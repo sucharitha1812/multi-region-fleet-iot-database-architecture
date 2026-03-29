@@ -1,0 +1,434 @@
+---
+title: "Multi-Region Fleet IoT Database Architecture Using CockroachDB"
+format:
+  pdf: default
+  html: default
+execute:
+  enabled: false
+---
+## Environment Setup
+
+In the terminal, in the Present Working Directory - please run this command to make sure the setup is up. 
+
+    - docker compose up
+
+
+## Scenario Design
+
+### Business Description
+A U.S. logistics company operates thousands of trucks across multiple regions. Each truck continuously streams telemetry (GPS and engine metrics), trips are logged for routing and compliance, and maintenance is scheduled proactively to reduce roadside failures and cost. Regional operations teams require low-latency access to current and historical data for dispatch, safety, and maintenance planning.
+
+
+### Why Distribution is Needed
+- **Sustained multi-region writes**: Continuous telemetry from thousands of vehicles creates high, concurrent write pressure that will hot-spot a single instance and risk backlogs/outages.
+- **Geo-latency for operations**: Dispatchers and mechanics in different regions need local reads/writes; centralizing all traffic adds cross-region latency to time-critical decisions.
+- **Availability & fault isolation**: A single database is a single point of failure; regional replication and placement are needed to keep ingestion and dashboards available during node/zone failures.
+- **Scalable growth**: Fleet size and sampling frequency will grow; horizontal scale is required to expand capacity without major redesign.
+
+### Sharding Strategy
+**Partitioning key**: region — all core tables are declared **REGIONAL BY ROW AS region** in CockroachDB so each row is physically placed in its home region.
+
+**Keys & locality**: UUID primary keys (write-friendly, globally unique). Child rows (telemetry, trip, maintenance) are co-located with their parent vehicle via the same vehicle_id and region, keeping common joins in-region.
+
+**Mobility policy**: If a truck’s home base changes, new rows use the new region; historical rows remain in their original region to preserve time-correct analytics.
+
+**Access patterns covered**: Low-latency regional ingestion and dashboards (local ranges/partitions) with distributed SQL available for cross-region analytics; ACID semantics and FK integrity are preserved across nodes.
+
+### Table Relationships
+**Tables (≥3 related, with explicit FKs)**:
+
+- **vehicle**
+**Columns**: vehicle_id UUID PK, org_id STRING, model STRING, region STRING CHECK IN (use1,usc1,usw1)
+
+- **telemetry**
+**Columns**: record_id UUID PK, vehicle_id UUID FK→vehicle(vehicle_id), ts TIMESTAMPTZ, metrics_json JSONB, region STRING
+
+- **trip**
+**Columns**: trip_id UUID PK, vehicle_id UUID FK→vehicle(vehicle_id), start_ts TIMESTAMPTZ, end_ts TIMESTAMPTZ NULL, route_id STRING, region STRING
+
+- **maintenance**
+**Columns**: maint_id UUID PK, vehicle_id UUID FK→vehicle(vehicle_id), date DATE, work_type STRING, notes STRING, region STRING
+
+![Table Relationships Diagram](images/table_relationships.jpg)
+
+
+## Implementation
+### Solution Type: Modern Distributed Database Systems
+
+### How does the system distribute data? 
+#### Automatic sharding mechanism
+CockroachDB is a distributed SQL database that automatically breaks each table’s key space into ranges that is small, contiguous chunks that the system can manage independently. Ranges are the unit of scale: as data grows or a hotspot emerges, CockroachDB splits large/hot ranges and rebalances them across nodes; when load subsides, it can merge small ranges. Each range has multiple replicas and one leaseholder replica that coordinates writes and serves the lowest-latency reads. In a multi-region database, placement policies bias leaseholders toward the region where rows are accessed. For the fleet scenario, rows with region = 'use1' are stored on ranges whose leaseholders live in use1; usc1 and usw1 rows are placed in those regions. Because the tables are set to “REGIONAL BY ROW” using the region column, this row-level locality happens automatically no application-side shard routing.
+
+#### Replication strategy
+Every range is replicated across multiple nodes using the Raft consensus protocol. A write commits when a quorum of replicas acknowledges it, giving durable, linearizable behavior at the range level. If a node or zone fails, CockroachDB automatically re-elects a leaseholder and re-replicates to restore the configured survivability target (e.g., survive zone failure). In multi-region deployments, operators can keep replicas within a region (to minimize latency for operational reads/writes) or spread replicas across zones/regions (to increase fault tolerance). Either way, telemetry ingestion and regional dashboards continue without manual failover runbooks, and the system rebalances as nodes join/leave or traffic shifts.
+
+#### Consistency model
+CockroachDB provides serializable isolation the strongest ANSI level implemented with MVCC and hybrid logical clocks. Transactions are fully ACID across nodes and regions, so foreign keys, unique constraints, and multi-row operations behave like they do on a single machine even though data is distributed. Cross-region analytics (e.g., nationwide maintenance reports) remain transactional and correct; they may incur higher latency than in-region queries but require no special code. Importantly, queries are location-transparent: the optimizer locates the relevant ranges and dispatches work to the appropriate leaseholders automatically.
+
+### Architectural diagram 
+![Legend: replicas ×3; ★ = leaseholder](images/architecture.jpg)
+CockroachDB multi-region architecture for IoT Fleet. Each table (vehicle, telemetry, trip, maintenance) is split into ranges that are replicated (e.g., ×3) with one ★ leaseholder per range. With REGIONAL BY ROW on the region column, rows live in their home region (use1, usc1, usw1), keeping common joins local. Ranges split and rebalance automatically as load changes; queries remain ACID/serializable across nodes.
+
+### Implementation and System-specific features used 
+
+The following implementation demonstrates the CockroachDB cluster setup and schema design.
+CockroachDB Admin UI was used to inspect node health, ranges, leaseholders, and cluster distribution.
+
+#### Code Implementation
+
+```{python}
+import subprocess
+import psycopg2
+from psycopg2.extras import RealDictCursor
+```
+
+```{python}
+def exec_cockroach_sql(sql, fetch=False):
+    """Execute SQL in CockroachDB"""
+    cmd = [
+        'docker', 'exec', '-i', 'roach1',
+        '/cockroach/cockroach', 'sql', '--insecure',
+        '--host=roach1:26257',
+        '-e', sql
+    ]
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        output = result.stdout if result.returncode == 0 else result.stderr
+
+        if output:
+            print(output.strip())
+
+        return result.returncode == 0, output
+    except Exception as e:
+        print(f"Error: {e}")
+        return False, str(e)
+
+# Test connection
+print("Testing CockroachDB connection:")
+exec_cockroach_sql("SELECT version();")
+
+![Cockroach DB UI](images/ui_nodes.jpg)
+
+```
+##### Step 2 : Create Database Schema
+Database Creation
+```{python}
+exec_cockroach_sql("""
+DROP DATABASE IF EXISTS fleet_iot CASCADE;
+CREATE DATABASE fleet_iot PRIMARY REGION "use1" REGIONS "usc1", "usw1";
+USE fleet_iot;
+
+CREATE TYPE region_enum AS ENUM ('use1', 'usc1', 'usw1');
+""")
+
+```
+
+Table Creation
+```{python}
+exec_cockroach_sql("""
+USE fleet_iot;
+
+CREATE TABLE vehicle (
+    vehicle_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    org_id STRING NOT NULL,
+    model STRING NOT NULL,
+    region crdb_internal_region NOT NULL
+) LOCALITY REGIONAL BY ROW AS region;
+
+CREATE TABLE telemetry (
+    record_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    vehicle_id UUID NOT NULL,
+    ts TIMESTAMPTZ NOT NULL,
+    metrics_json JSONB,
+    region crdb_internal_region NOT NULL,
+    FOREIGN KEY (vehicle_id) REFERENCES vehicle (vehicle_id) ON DELETE RESTRICT
+) LOCALITY REGIONAL BY ROW AS region;
+
+CREATE TABLE trip (
+    trip_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    vehicle_id UUID NOT NULL,
+    start_ts TIMESTAMPTZ NOT NULL,
+    end_ts TIMESTAMPTZ,
+    route_id STRING NOT NULL,
+    region crdb_internal_region NOT NULL,
+    FOREIGN KEY (vehicle_id) REFERENCES vehicle (vehicle_id) ON DELETE RESTRICT
+) LOCALITY REGIONAL BY ROW AS region;
+
+CREATE TABLE maintenance (
+    maint_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    vehicle_id UUID NOT NULL,
+    date DATE NOT NULL,
+    work_type STRING NOT NULL,
+    notes STRING,
+    region crdb_internal_region NOT NULL,
+    FOREIGN KEY (vehicle_id) REFERENCES vehicle (vehicle_id) ON DELETE RESTRICT
+) LOCALITY REGIONAL BY ROW AS region;
+""")
+
+```
+
+![Schema Creation](images/schema_creation.jpg)
+
+##### Step 3 : Data and Distribution
+Data Insertion
+```{python}
+exec_cockroach_sql("""
+USE fleet_iot;
+
+-- Insert 4 vehicles across 3 regions
+INSERT INTO vehicle (vehicle_id, org_id, model, region) VALUES
+  (gen_random_uuid(), 'OrgA', 'VolvoX', 'use1'),
+  (gen_random_uuid(), 'OrgA', 'TeslaY', 'use1'),
+  (gen_random_uuid(), 'OrgB', 'FordZ', 'usc1'),
+  (gen_random_uuid(), 'OrgC', 'NissanN', 'usw1');
+
+-- Insert 24 telemetry records (6 per vehicle)
+WITH v AS (
+  SELECT vehicle_id, region FROM vehicle
+)
+INSERT INTO telemetry (vehicle_id, ts, metrics_json, region)
+SELECT vehicle_id, now() - (i || ' minutes')::INTERVAL, 
+       jsonb_build_object('speed', 50 + i, 'temp', 70 + i), region
+FROM v, generate_series(1, 6) AS i;
+
+-- Insert 5 trip records
+INSERT INTO trip (vehicle_id, start_ts, end_ts, route_id, region)
+SELECT vehicle_id, now() - INTERVAL '1 hour', now(), 'R001', region
+FROM vehicle
+LIMIT 5;
+
+-- Insert 5 maintenance records
+INSERT INTO maintenance (vehicle_id, date, work_type, notes, region)
+SELECT vehicle_id, current_date, 'Brake Check', 'Inspected brake pads', region
+FROM vehicle
+LIMIT 5;
+""")
+
+```
+![](images/data_distribution.jpg)
+
+```{python}
+exec_cockroach_sql("""
+USE fleet_iot;
+
+SHOW RANGES FROM TABLE vehicle;
+SHOW RANGES FROM TABLE telemetry;
+SHOW RANGES FROM TABLE trip;
+SHOW RANGES FROM TABLE maintenance;
+""")
+
+```
+
+Used SHOW RANGES to inspect how CockroachDB physically distributed tables across regions. Each table is split into multiple ranges, each range being replicated across all 3 nodes (use1, usc1, and usw1). The leaseholders are distributed, meaning CockroachDB automatically balanced workload and ensured low-latency local reads. This confirms that the REGIONAL BY ROW AS region configuration works as intended and provides real-world geo-partitioning benefits.
+
+![](images/distributed_ranges.jpg)
+![](images/hot_ranges.jpg)
+
+
+Foreign Key Test: DELETE → ROLLBACK
+```{python}
+exec_cockroach_sql("""
+USE fleet_iot;
+
+-- This DELETE will fail because child rows exist (telemetry, trip, maintenance)
+-- The ROLLBACK ensures no accidental deletion during testing
+
+BEGIN;
+
+-- Pick any vehicle ID to test (even a random one)
+-- Since default gen_random_uuid() values are used, a subquery retrieves one record dynamically
+DELETE FROM vehicle
+WHERE vehicle_id = (SELECT vehicle_id FROM vehicle LIMIT 1);
+
+ROLLBACK;
+""")
+
+```
+
+This step attempts to delete a `vehicle` row that has existing child rows in the `telemetry` table.
+
+CockroachDB correctly returned a **foreign key violation**, proving that:
+
+- Referential integrity is strictly enforced across distributed nodes
+- ACID transactions are supported (the query is wrapped in `BEGIN` ... `ROLLBACK` to prevent accidental deletion)
+
+This validates CockroachDB’s ability to enforce schema constraints and maintain consistency at scale, with no special handling required for multi-region FK enforcement.
+
+Region-Grouped Join + Aggregation
+```{python}
+exec_cockroach_sql("""
+USE fleet_iot;
+
+SELECT v.region, COUNT(*) AS telemetry_count
+FROM telemetry t
+JOIN vehicle v USING (vehicle_id)
+GROUP BY v.region
+ORDER BY v.region;
+""")
+
+```
+
+This step executes a JOIN query that groups telemetry records by vehicle.region. This query traverses multiple tables and relies on the foreign key relationship between telemetry.vehicle_id and vehicle.vehicle_id. Because the tables use REGIONAL BY ROW AS region, CockroachDB must internally access multiple shards to complete this query. Despite the distributed nature, the SQL runs without requiring special routing logic, confirming that CockroachDB transparently handles cross-shard joins and aggregations.
+
+Show Distributed Plan
+```{python}
+exec_cockroach_sql("""
+USE fleet_iot;
+
+EXPLAIN (DISTSQL)
+SELECT v.region, COUNT(*) AS telemetry_count
+FROM telemetry t
+JOIN vehicle v USING (vehicle_id)
+GROUP BY v.region
+ORDER BY v.region;
+""")
+
+```
+
+![](images/distributed_plan.jpg)
+
+### RESULTS
+
+#### System-specific features used 
+
+**1. Multi-region database & regions**
+
+- **What it does**: Makes the database region-aware so data and leaders live near workloads.
+   
+- **How I use it**: Create the fleet database with a primary region and add two more (e.g., use1, usc1, usw1) to match where trucks and teams operate.
+   
+- **Evidence**: “Show Regions” output; Admin UI overview (cluster/regions).
+ 
+
+**2.Row-level locality — REGIONAL BY ROW (using region column)**
+    
+- **What it does**: Places each row in a specific region based on a column value as in it keeps related data local.
+    
+- **How I use it**: Set vehicle, telemetry, trip, and maintenance to REGIONAL BY ROW using the region column so a truck’s rows live in that truck’s region. Common joins (vehicle→telemetry/trip/maintenance) stay in-region.
+    
+- **Evidence**: “Show Create Table” showing locality; “Show Ranges” proving per-region placement. 
+
+
+**3.Database region enum type (for region)**
+    
+- **What it does**: Built-in enum of allowed regions; enables strict validation and “AS region” placement.
+    
+- **How I use it**:Type each table’s region column with the database region enum so only valid regions are stored and REGIONAL BY ROW AS region is supported.
+    
+- **Evidence**: “Show Enums” listing the region enum; table DDL 
+
+
+**4.Automatic sharding with ranges (splitting & rebalancing)**
+    
+- **What it does**: CockroachDB automatically splits tables into ranges (shards) and rebalances them across nodes; elects a leaseholder replica per range for low-latency reads/writes.
+    
+- **How I use it**: Rely on the default behavior as telemetry volume grows—no app-level shard routing or manual resharding.
+    
+- **Evidence**: “Show Ranges” for telemetry
+
+
+**5.Replication & survivability (Raft consensus)**
+    
+- **What it does**: Each range is replicated (e.g., ×3) across nodes; quorum writes provide durability and failover. Optional survivability goals define tolerance to zone/region failures.
+    
+- **How I use it**: Use default replication; optionally set a survivability goal appropriate to the demo cluster.
+    
+- **Evidence**: Admin UI Nodes/Ranges;from the architecture diagram (replicas ×3; ★ = leaseholder).
+
+
+**6.ACID transactions & cross-node foreign keys**
+    
+- **What it does**: Serializable isolation with MVCC/HLC; foreign keys and constraints work across nodes/regions.
+    
+- **How I use it**: Keep strict FKs from child tables (telemetry, trip, maintenance) to vehicle.
+    
+- **Evidence**: Attempted parent delete with dependent rows shows FK violation (capture error + rollback screenshot).
+
+
+**7.Distributed SQL Query Routing**
+    
+- **What it does**: The optimizer routes queries to the right ranges/leaseholders; standard SQL works regardless of physical location.
+    
+- **How I use it**: : Run region-grouped joins/aggregations (e.g., telemetry counts by region) with no special routing logic.
+    
+- **Evidence**: Query results grouped by region
+
+
+**8.Observability & admin tooling**
+    
+- **What it does**: Built-in UI and SQL statements reveal placement, replicas, leaders, and activity.
+    
+- **How I use it**: Capture screenshots of Nodes, Ranges, Statements/Transactions, and Hot Ranges to prove automatic distribution and locality.
+    
+- **Evidence**: From the Admin UI 
+
+## Comparative Analysis
+
+#### 1. PostgreSQL Comparison
+**Single instance:**A single PostgreSQL server is operationally simple with one process and straightforward backups and monitoring. It is limited to one machine for CPU, disk, and availability. In an IoT Fleet Telemetry & Predictive Maintenance scenario, I have continuous multi-region telemetry writes plus regional dashboards. A single Postgres host becomes a throughput bottleneck and a single point of failure. Cross-region teams would also incur extra latency for every read and write.
+
+**Complexity:** CockroachDB introduces distributed concepts that do not exist in single-node Postgres: ranges that act as automatic shards, replicas, leaseholders, Raft quorum commits, and multi-region locality settings such as REGIONAL BY ROW. You operate a cluster with multiple nodes and regions and you must understand placement and leadership. However, CockroachDB removes the need for manual sharding in the application, cross-shard foreign key workarounds, hand-managed rebalancing, and custom retry logic that a global Postgres deployment would require.
+
+**Benefits:** CockroachDB keeps a PostgreSQL-compatible SQL surface while automatically sharding tables into ranges, replicating those ranges, and biasing leaseholders close to where rows are accessed. With the tables set to REGIONAL BY ROW AS region, each truck’s vehicle, telemetry, trip, and maintenance rows live in that truck’s home region. Most operational joins are in-region and low latency. The system still provides ACID transactions and foreign keys across nodes and regions. That combination of global distribution plus ACID FKs is not feasible with a single Postgres instance without significant and fragile application code.
+
+#### 2. Distribution Strategy
+**How it works:**CockroachDB automatically divides each table’s key space into ranges. Ranges are replicated, for example three copies, across nodes. One replica is the leaseholder that serves the lowest latency reads and coordinates writes. Because the database is multi-region and each core table is REGIONAL BY ROW on the region column, the leaseholder for a row is biased to that row’s home region: use1, usc1, or usw1. This matches the Part 1 design and Part 2 implementation. Telemetry writes land in the truck’s region. Joins like vehicle to telemetry or trip or maintenance typically execute locally. Cross-region analytics still work through distributed SQL.
+
+**Failure handling:**If a node or zone fails, Raft elects a new leaseholder from remaining replicas, and the system re-replicates to restore redundancy. Ranges also split and rebalance automatically as data grows or hotspots appear. Ingestion continues and dashboards remain available without manual failover or resharding.
+
+**Trade-offs:**
+
+- **Consistency vs latency:** CockroachDB keeps serializable consistency. Cross-region writes can be slower than in-region writes because of quorum round trips.
+
+- **Scalability vs complexity:** You gain horizontal scale and multi-region survivability, but you operate a distributed cluster with more moving parts instead of one server.
+
+- **Durability vs cost:** Replication, for example three copies, increases storage needs and inter-node traffic.
+
+
+#### 3. Cost Analysis (Path B: Distributed Systems)
+**Cloud or service costs if applicable:** Multi-region clusters consume more compute, more storage due to replication, and more network bandwidth than a single Postgres VM. If you use a managed offering such as CockroachDB Dedicated or Serverless, you trade infrastructure and ops time for a subscription that includes SRE operations, upgrades, backups, and availability SLAs.
+
+**Licensing costs if applicable:** This implementation runs locally in Docker with no license fee. In production, CockroachDB offers paid enterprise and managed tiers. Teams weigh license or subscription expense against the engineering effort and risk of building and operating homegrown sharding on Postgres.
+
+**Managed service benefits vs costs:** A managed service adds predictable spend but reduces operational toil: automated scaling, patching, backups, observability, and multi-region best practices. For organizations without 24x7 database operations, these savings and lower downtime risk often offset subscription costs.
+
+
+#### 4. Use-Case Fit
+**Best for:**
+
+- The scenario: IoT fleet telemetry with regional operations. Continuous multi-region writes, in-region operational queries, and strict correctness with ACID foreign keys.
+
+- Multi-region OLTP apps that need data locality plus global reporting.
+
+- SaaS, financial, and retail systems that require foreign keys, unique constraints, and transactions across nodes and regions.
+
+**Not good for:**
+
+- Small single-region apps where one Postgres VM is simpler and sufficient.
+
+- Heavy analytical scans or complex BI where a columnar warehouse is a better fit.
+
+- Ultra-low-latency global writes that can accept eventual consistency, where a geo-KV or NoSQL store may be cheaper or faster.
+
+**Real examples with similar approaches:**
+
+- DoorDash has publicly discussed using CockroachDB for high-scale services, which illustrates industry adoption of distributed SQL beyond single-region Postgres.
+
+- Google operates Spanner, another distributed SQL system, for mission-critical services. Its architectural model of global sharding, replication, and strong consistency is similar in spirit to what I implement here with CockroachDB.
+
+## Challenges and Lessons Learned
+
+Implementing a distributed SQL system in CockroachDB was more complex than expected. 
+One challenge was configuring the Docker Compose cluster with correct --locality flags 
+to simulate multiple regions. Another difficulty was ensuring that LOCALITY REGIONAL BY ROW 
+worked correctly for partitioning tables, since it required careful schema design and ENUM definitions. 
+
+I also learned that distributed queries introduce trade-offs between consistency and latency: 
+while CockroachDB ensures strong consistency with Raft replication, multi-region writes 
+sometimes added noticeable latency. Debugging query distribution through SHOW RANGES and EXPLAIN 
+was a valuable learning experience, as it showed how ranges and leaseholders actually move 
+across nodes. 
+
+Overall, I gained hands-on insights into the benefits (fault tolerance, scale-out) 
+and costs (higher complexity, cross-region overhead) of distributed databases.

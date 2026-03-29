@@ -1,0 +1,54 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# Virtual environments
+venv/
+.env/
+.venv/
+
+# Jupyter Notebook checkpoints
+.ipynb_checkpoints/
+
+# Environment variables
+.env
+.env.*
+
+# Python packaging
+build/
+dist/
+*.egg-info/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE files
+.vscode/
+.idea/
+
+# Logs
+*.log
+
+# Database / local data
+*.sqlite3
+*.db
+
+# Docker volumes and generated data
+cockroach-data/
+docker-data/
+*.tar
+
+# Generated reports
+report/*.html
+report/*.docx
+
+# Temporary files
+tmp/
+temp/
+
+# Mac files
+.AppleDouble
+.LSOverride

@@ -1,0 +1,64 @@
+version: '3.8'
+
+services:
+  roach1:
+    image: cockroachdb/cockroach:latest-v23.1
+    container_name: roach1
+    hostname: roach1
+    networks:
+      - roachnet
+    ports:
+      - "26257:26257"  # SQL port
+      - "8080:8080"    # Admin UI
+    volumes:
+      - roach1_data:/cockroach/cockroach-data
+    command: start --insecure --join=roach1,roach2,roach3 --listen-addr=roach1:26257 --http-addr=roach1:8080 --locality=region=use1
+
+  roach2:
+    image: cockroachdb/cockroach:latest-v23.1
+    container_name: roach2
+    hostname: roach2
+    networks:
+      - roachnet
+    ports:
+      - "26258:26257"
+      - "8081:8080"
+    volumes:
+      - roach2_data:/cockroach/cockroach-data
+    command: start --insecure --join=roach1,roach2,roach3 --listen-addr=roach2:26257 --http-addr=roach2:8080 --locality=region=usc1
+
+  roach3:
+    image: cockroachdb/cockroach:latest-v23.1
+    container_name: roach3
+    hostname: roach3
+    networks:
+      - roachnet
+    ports:
+      - "26259:26257"
+      - "8082:8080"
+    volumes:
+      - roach3_data:/cockroach/cockroach-data
+    command: start --insecure --join=roach1,roach2,roach3 --listen-addr=roach3:26257 --http-addr=roach3:8080 --locality=region=usw1
+
+  roach-init:
+    image: cockroachdb/cockroach:latest-v23.1
+    container_name: roach-init
+    networks:
+      - roachnet
+    depends_on:
+      - roach1
+      - roach2
+      - roach3
+    volumes:
+      - ./init-scripts:/docker-entrypoint-initdb.d
+    command: init --insecure --host=roach1:26257
+    restart: on-failure
+
+networks:
+  roachnet:
+    driver: bridge
+
+volumes:
+  roach1_data:
+  roach2_data:
+  roach3_data:

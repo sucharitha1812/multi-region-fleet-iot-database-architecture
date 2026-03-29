@@ -1,0 +1,9 @@
+cockroachdb
+psycopg2-binary
+sqlalchemy
+pandas
+numpy
+jupyter
+notebook
+matplotlib
+tabulate
